@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { query, queryOne } from '../config/database.js';
 import { AppError } from '../middleware/errorHandler.js';
 import type { AuthRequest } from '../middleware/auth.js';
+import { findOwnedSession } from '../utils/sessionOwnership.js';
 
 const router = Router();
 
@@ -46,13 +47,9 @@ router.get('/sessions/:id', async (req: AuthRequest, res: Response, next: NextFu
   try {
     const { id } = req.params;
 
-    const session = await queryOne(
-      `SELECT vs.*, p.title as project_title
-       FROM viewer_sessions vs
-       JOIN projects p ON p.id = vs.project_id
-       WHERE vs.id = $1`,
-      [id]
-    );
+    // Ownership check: only the user who owns the session's project may
+    // read it; other users' sessions answer 404, same as a missing one.
+    const session = await findOwnedSession(id, req.user!.id);
 
     if (!session) {
       throw new AppError(404, 'Session not found');
@@ -69,6 +66,14 @@ router.put('/sessions/:id', async (req: AuthRequest, res: Response, next: NextFu
   try {
     const { id } = req.params;
     const { current_node_id, current_time_ms, state_data, is_completed } = req.body;
+
+    // Ownership check before mutating: 404 for sessions whose project
+    // belongs to another user.
+    const ownedSession = await findOwnedSession(id, req.user!.id);
+
+    if (!ownedSession) {
+      throw new AppError(404, 'Session not found');
+    }
 
     const updates: string[] = [];
     const values: any[] = [];
@@ -119,11 +124,9 @@ router.post('/sessions/:sessionId/events', async (req: AuthRequest, res: Respons
     const { sessionId } = req.params;
     const { event_type, node_id, edge_id, timestamp_ms, event_data } = req.body;
 
-    // Verify session exists
-    const session = await queryOne(
-      'SELECT project_id FROM viewer_sessions WHERE id = $1',
-      [sessionId]
-    );
+    // Verify the session exists AND belongs to a project the caller owns;
+    // otherwise any logged-in user could inject events into any session.
+    const session = await findOwnedSession(sessionId, req.user!.id);
 
     if (!session) {
       throw new AppError(404, 'Session not found');
