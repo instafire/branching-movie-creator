@@ -1,6 +1,6 @@
 import { WebSocketServer, WebSocket } from 'ws';
-import jwt from 'jsonwebtoken';
 import { query } from '../config/database.js';
+import { authenticateToken, userOwnsProject } from './auth.js';
 
 interface AuthenticatedWebSocket extends WebSocket {
   userId?: string;
@@ -13,8 +13,6 @@ interface WSMessage {
   payload: any;
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-in-production';
-
 export function setupWebSocket(wss: WebSocketServer): void {
   wss.on('connection', (ws: AuthenticatedWebSocket, req) => {
     ws.isAlive = true;
@@ -22,15 +20,14 @@ export function setupWebSocket(wss: WebSocketServer): void {
     const url = new URL(req.url || '', 'ws://localhost');
     const token = url.searchParams.get('token');
 
-    if (token) {
-      try {
-        const decoded = jwt.verify(token, JWT_SECRET) as { userId: string };
-        ws.userId = decoded.userId;
-      } catch {
-        ws.close(4001, 'Invalid token');
-        return;
-      }
+    // Authentication is required: a tokenless or invalid-token socket is
+    // rejected instead of being let in anonymously.
+    const userId = authenticateToken(token);
+    if (!userId) {
+      ws.close(4001, 'Authentication required');
+      return;
     }
+    ws.userId = userId;
 
     ws.on('message', (data) => {
       try {
@@ -118,6 +115,17 @@ async function handleJoinProject(
   ws: AuthenticatedWebSocket,
   payload: { projectId: string }
 ): Promise<void> {
+  // Only the project owner may join its room; anyone else would receive
+  // node_moved/edge_created/cursor_move broadcasts for a project that is
+  // not theirs. Denied joins leave projectId unset, so no broadcasts flow.
+  if (!ws.userId || !(await userOwnsProject(ws.userId, payload.projectId))) {
+    ws.send(JSON.stringify({
+      type: 'join_denied',
+      payload: { message: 'Project not found' },
+    }));
+    return;
+  }
+
   ws.projectId = payload.projectId;
 
   const users = await query<{ username: string }>(
